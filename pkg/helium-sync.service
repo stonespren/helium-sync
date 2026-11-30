@@ -5,10 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 ExecStart=/usr/bin/helium-sync sync --background
 Nice=19
 IOSchedulingClass=idle
-MemoryMax=100M
+MemoryMax=256M
 CPUQuota=25%
 
 [Install]

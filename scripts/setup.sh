@@ -757,10 +757,11 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 ExecStart=${BINARY_PATH} sync --background
 Nice=19
 IOSchedulingClass=idle
-MemoryMax=100M
+MemoryMax=256M
 CPUQuota=25%
 Environment=AWS_PROFILE=${AWS_PROFILE_NAME}
 Environment=AWS_DEFAULT_REGION=${AWS_REGION}
