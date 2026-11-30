@@ -149,6 +149,7 @@ Example for Nextcloud with client-side encryption, which backs up the full profi
 | `s3_endpoint` | AWS | The URL of an S3-compatible service. |
 | `s3_path_style` | `false` | Use path-style addressing. Many S3-compatible services need this. |
 | `sse_s3` | `false` | Request S3 server-side encryption. |
+| `require_encryption` | `true` | Refuse to run if the remote does not encrypt on this computer. See [Encryption](#encryption). |
 | `snapshot` | `auto` | See [ZFS snapshots](#zfs-snapshots). |
 | `include_paths` | see above | Paths relative to the profile directory. `.` includes the full profile. |
 | `exclude_names` | see above | Path components to skip. |
@@ -156,11 +157,17 @@ Example for Nextcloud with client-side encryption, which backs up the full profi
 | `keep_daily` | 14 | Also keep the newest backup of each of this number of days. Set `-1` to keep no daily backups. |
 | `sync_profiles` | all | Profile names to sync. |
 
-`scripts/setup.sh` writes an S3 configuration only. For the rclone backend, write the config file yourself.
+`scripts/setup.sh` writes an S3 configuration only, with `require_encryption` set to `false`. For the rclone backend, write the config file yourself.
 
 ### Encryption
 
-The rclone backend does not encrypt. To encrypt on your computer, make an rclone `crypt` remote that wraps your storage remote, and use the `crypt` remote in `rclone_remote`. Keep a copy of the `crypt` passwords outside this computer. Without them, you cannot restore.
+helium-sync does not encrypt data itself. An rclone `crypt` remote encrypts the file contents and the file names on this computer, before the upload.
+
+1. Make a `crypt` remote that wraps your storage remote, for example with `rclone config`.
+2. Set `rclone_remote` to the `crypt` remote.
+3. Keep a copy of the `crypt` passwords outside this computer. Without them, you cannot restore.
+
+By default, `require_encryption` is `true`. Then helium-sync refuses to start if the remote is not a `crypt` remote, or an `alias` of one. The S3 backend always fails this check, because with `sse_s3` the provider holds the key. To use a remote without encryption, set `require_encryption` to `false`.
 
 ## Remote layout
 

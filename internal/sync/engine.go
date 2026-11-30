@@ -67,6 +67,9 @@ func NewEngine(cfg *config.Config) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening %s backend: %w", cfg.Backend, err)
 	}
+	if cfg.EncryptionRequired() && !store.Encrypted() {
+		return nil, fmt.Errorf("the %s backend does not encrypt on this machine: use an rclone crypt remote, or set require_encryption to false", cfg.Backend)
+	}
 	return &Engine{
 		cfg:    cfg,
 		remote: &Remote{store: store},

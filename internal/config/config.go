@@ -41,6 +41,10 @@ type Config struct {
 	AWSProfile  string `json:"aws_profile,omitempty"`
 	SSE         bool   `json:"sse_s3"`
 
+	// RequireEncryption (default true) refuses a store that does not encrypt
+	// on this machine, such as a plain rclone remote or S3.
+	RequireEncryption *bool `json:"require_encryption,omitempty"`
+
 	// Snapshot is "auto" (default), "zfs" or "none".
 	Snapshot string `json:"snapshot,omitempty"`
 
@@ -89,6 +93,11 @@ func LockFilePath() string {
 func DefaultHeliumPath() string {
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, DefaultHeliumDir)
+}
+
+// EncryptionRequired returns the effective require_encryption setting.
+func (c *Config) EncryptionRequired() bool {
+	return c.RequireEncryption == nil || *c.RequireEncryption
 }
 
 // Load reads the configuration from disk.

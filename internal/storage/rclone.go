@@ -9,7 +9,7 @@ import (
 	"time"
 
 	_ "github.com/rclone/rclone/backend/alias"
-	_ "github.com/rclone/rclone/backend/crypt"
+	"github.com/rclone/rclone/backend/crypt"
 	_ "github.com/rclone/rclone/backend/local"
 	_ "github.com/rclone/rclone/backend/memory"
 	_ "github.com/rclone/rclone/backend/s3"
@@ -109,4 +109,19 @@ func (r *Rclone) Check(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// Encrypted reports whether the remote is, or wraps, an rclone crypt remote.
+func (r *Rclone) Encrypted() bool {
+	for f := r.f; f != nil; {
+		if _, ok := f.(*crypt.Fs); ok {
+			return true
+		}
+		unwrap := f.Features().UnWrap
+		if unwrap == nil {
+			return false
+		}
+		f = unwrap()
+	}
+	return false
 }

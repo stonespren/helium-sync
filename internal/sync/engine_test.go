@@ -7,8 +7,11 @@ import (
 	"reflect"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/rclone/rclone/fs/config/obscure"
 
 	"github.com/stonespren/helium-sync/internal/config"
 	"github.com/stonespren/helium-sync/internal/profile"
@@ -73,6 +76,8 @@ func TestBackupRestorePrune(t *testing.T) {
 		Snapshot:     "none",
 		KeepLast:     1,
 		KeepDaily:    0,
+
+		RequireEncryption: noEncryption(),
 	}
 	eng, err := NewEngine(cfg)
 	if err != nil {
@@ -166,7 +171,7 @@ func TestSyncRefusesLiveProfileWithoutSnapshot(t *testing.T) {
 	}
 	eng, err := NewEngine(&config.Config{
 		HeliumDir: heliumDir, Backend: "rclone", RcloneRemote: filepath.Join(home, "remote"),
-		Snapshot: "none", KeepLast: 1,
+		Snapshot: "none", KeepLast: 1, RequireEncryption: noEncryption(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -180,3 +185,59 @@ func TestSyncRefusesLiveProfileWithoutSnapshot(t *testing.T) {
 }
 
 func itoaPid() string { return strconv.Itoa(os.Getpid()) }
+
+func noEncryption() *bool { b := false; return &b }
+
+func TestRequireEncryption(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	store := filepath.Join(home, "store")
+	t.Setenv("RCLONE_CONFIG_HSTESTCRYPT_TYPE", "crypt")
+	t.Setenv("RCLONE_CONFIG_HSTESTCRYPT_REMOTE", store)
+	t.Setenv("RCLONE_CONFIG_HSTESTCRYPT_PASSWORD", obscure.MustObscure("test password"))
+	t.Setenv("RCLONE_CONFIG_HSTESTALIAS_TYPE", "alias")
+	t.Setenv("RCLONE_CONFIG_HSTESTALIAS_REMOTE", "hstestcrypt:sub")
+
+	heliumDir := filepath.Join(home, "helium")
+	prof := profile.Profile{Name: "Default", Path: filepath.Join(heliumDir, "Default")}
+	write(t, filepath.Join(prof.Path, "Bookmarks"), "plaintext-bookmark-marker")
+
+	newEng := func(remote string) (*Engine, error) {
+		return NewEngine(&config.Config{
+			HeliumDir: heliumDir, Backend: "rclone", RcloneRemote: remote,
+			Snapshot: "none", KeepLast: 1,
+		})
+	}
+
+	if _, err := newEng(filepath.Join(home, "plain")); err == nil {
+		t.Fatal("plain remote accepted while encryption is required")
+	}
+	if _, err := newEng("hstestalias:"); err != nil {
+		t.Fatalf("alias to a crypt remote refused: %v", err)
+	}
+	eng, err := newEng("hstestcrypt:")
+	if err != nil {
+		t.Fatalf("crypt remote refused: %v", err)
+	}
+	if _, err := eng.SyncProfile(context.Background(), prof, false); err != nil {
+		t.Fatal(err)
+	}
+
+	files := 0
+	filepath.WalkDir(store, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		files++
+		b, _ := os.ReadFile(p)
+		for _, needle := range []string{"plaintext-bookmark-marker", "Bookmarks", "file_checksums"} {
+			if strings.Contains(string(b), needle) || strings.Contains(p, needle) {
+				t.Errorf("%q readable in stored file %s", needle, p)
+			}
+		}
+		return nil
+	})
+	if files < 3 {
+		t.Fatalf("expected an object and two manifests in the store, found %d files", files)
+	}
+}

@@ -705,6 +705,7 @@ cat > "${CONFIG_FILE}" <<EOF
   "s3_bucket": "${S3_BUCKET}",
   "s3_region": "${AWS_REGION}",
   "aws_profile": "${AWS_PROFILE_NAME}",
+  "require_encryption": false,
   "sync_interval_minutes": ${SYNC_INTERVAL},
   "sync_profiles": ${SYNC_PROFILES_JSON},
   "log_level": "info",

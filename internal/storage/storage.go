@@ -21,4 +21,6 @@ type Store interface {
 	ListDirs(ctx context.Context, prefix string) ([]string, error)
 	// Check verifies that the store is reachable.
 	Check(ctx context.Context) error
+	// Encrypted reports whether the store encrypts data before it leaves this machine.
+	Encrypted() bool
 }

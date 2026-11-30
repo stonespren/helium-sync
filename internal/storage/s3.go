@@ -146,3 +146,6 @@ func (c *S3) Check(ctx context.Context) error {
 	}
 	return nil
 }
+
+// Encrypted is false: server-side encryption gives the provider the key.
+func (c *S3) Encrypted() bool { return false }
