@@ -52,8 +52,22 @@ func runStatus() error {
 	}
 
 	fmt.Printf("Sync interval: %d minutes\n", cfg.SyncInterval)
-	fmt.Printf("S3 bucket: %s\n", cfg.S3Bucket)
-	fmt.Printf("Region: %s\n", cfg.S3Region)
+	if cfg.Backend == "rclone" {
+		fmt.Printf("Remote: %s (rclone)\n", cfg.RcloneRemote)
+	} else {
+		fmt.Printf("S3 bucket: %s\n", cfg.S3Bucket)
+		fmt.Printf("Region: %s\n", cfg.S3Region)
+		if cfg.S3Endpoint != "" {
+			fmt.Printf("Endpoint: %s\n", cfg.S3Endpoint)
+		}
+	}
+	fmt.Printf("Snapshot: %s\n", cfg.Snapshot)
+	fmt.Printf("Retention: last %d, daily %d\n", cfg.KeepLast, cfg.KeepDaily)
+	if profile.HeliumRunning(cfg.HeliumDir) {
+		fmt.Println("Helium: running")
+	} else {
+		fmt.Println("Helium: not running")
+	}
 
 	// Device ID
 	deviceID, err := config.GetDeviceID()

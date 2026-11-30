@@ -19,7 +19,7 @@ func newSyncCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "sync",
 		Short: "Manually sync profile data",
-		Long:  "Synchronize Helium browser profile data with S3.",
+		Long:  "Synchronize Helium browser profile data with the remote.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runSync(profileName, background)
 		},

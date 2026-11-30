@@ -14,7 +14,7 @@ import (
 
 	"github.com/stonespren/helium-sync/internal/config"
 	"github.com/stonespren/helium-sync/internal/profile"
-	s3client "github.com/stonespren/helium-sync/internal/s3"
+	"github.com/stonespren/helium-sync/internal/snapshot"
 )
 
 const (
@@ -55,20 +55,22 @@ const (
 // Engine performs sync operations.
 type Engine struct {
 	cfg      *config.Config
-	s3       *s3client.Client
+	remote   *Remote
+	filter   profile.Filter
 	logger   *Logger
 	progress *ProgressBar
 }
 
 // NewEngine creates a new sync engine.
 func NewEngine(cfg *config.Config) (*Engine, error) {
-	client, err := s3client.New(cfg)
+	store, err := newStore(context.Background(), cfg)
 	if err != nil {
-		return nil, fmt.Errorf("creating S3 client: %w", err)
+		return nil, fmt.Errorf("opening %s backend: %w", cfg.Backend, err)
 	}
 	return &Engine{
 		cfg:    cfg,
-		s3:     client,
+		remote: &Remote{store: store},
+		filter: profile.NewFilter(cfg.IncludePaths, cfg.ExcludeNames),
 		logger: WithComponent("sync"),
 	}, nil
 }
@@ -95,6 +97,320 @@ func (e *Engine) finishProgress() {
 	if e.progress != nil {
 		e.progress.Finish()
 	}
+}
+
+// readRoot returns the directory to read prof from and a release function.
+// With a ZFS snapshot the profile is read at one point in time, so SQLite and
+// LevelDB files are consistent with each other even while Helium writes.
+func (e *Engine) readRoot(ctx context.Context, prof profile.Profile, running bool) (string, func(), error) {
+	noop := func() {}
+	if e.cfg.Snapshot != "none" {
+		snap, err := snapshot.Take(ctx, prof.Path)
+		if err == nil {
+			e.logger.Debugf("reading %s from snapshot %s@%s", prof.Name, snap.Dataset, snap.Name)
+			return snap.Path, func() {
+				if err := snap.Release(context.Background()); err != nil {
+					e.logger.Error("releasing snapshot", err)
+				}
+			}, nil
+		}
+		if e.cfg.Snapshot == "zfs" {
+			return "", noop, fmt.Errorf("taking snapshot: %w", err)
+		}
+		if err != snapshot.ErrUnsupported {
+			e.logger.Warnf("snapshot failed, falling back to the live profile: %v", err)
+		}
+	}
+	if running {
+		return "", noop, fmt.Errorf("Helium is running and no snapshot is available; skipping %s to avoid copying databases mid-write", prof.Name)
+	}
+	return prof.Path, noop, nil
+}
+
+// writesLocal reports whether applying d changes files in the local profile.
+func writesLocal(d Delta, choice ConflictChoice) bool {
+	return d.RemoteOnly || d.RemoteChanged || d.RemoteDeleted || (d.BothChanged && choice == ChoiceKeepRemote)
+}
+
+// SyncProfile synchronizes a single profile using three-way merge.
+func (e *Engine) SyncProfile(ctx context.Context, prof profile.Profile, interactive bool) (*SyncResult, error) {
+	e.logger.Infof("starting sync for profile: %s", prof.Name)
+	result := &SyncResult{ProfileName: prof.Name}
+
+	if lastSync, err := GetLastSyncTime(prof.Name); err == nil {
+		elapsed := time.Since(lastSync).Seconds()
+		if elapsed < debounceSeconds {
+			e.logger.Infof("debounce: last sync was %.0fs ago, skipping (threshold %ds)", elapsed, debounceSeconds)
+			return result, nil
+		}
+	}
+
+	running := profile.HeliumRunning(e.cfg.HeliumDir)
+	root, release, err := e.readRoot(ctx, prof, running)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	e.logger.Debug("scanning profile")
+	cache := e.loadChecksumCache(prof.Name)
+	localFiles, err := profile.ScanProfile(root, e.filter, cache)
+	if err != nil {
+		return nil, fmt.Errorf("scanning profile %s: %w", prof.Name, err)
+	}
+	e.saveChecksumCache(prof.Name, cache)
+
+	localChecksums := make(map[string]string, len(localFiles))
+	localFileMap := make(map[string]profile.FileEntry, len(localFiles))
+	for _, f := range localFiles {
+		localChecksums[f.RelPath] = f.Checksum
+		localFileMap[f.RelPath] = f
+	}
+
+	deviceID, err := config.GetDeviceID()
+	if err != nil {
+		return nil, fmt.Errorf("getting device ID: %w", err)
+	}
+
+	remoteManifest, err := e.remote.Current(ctx, prof.Name)
+	if err != nil {
+		return nil, fmt.Errorf("getting remote manifest: %w", err)
+	}
+
+	if remoteManifest == nil {
+		e.logger.Info("no remote manifest found, performing initial upload")
+		res, err := e.initialUpload(ctx, prof, localFiles, localChecksums, deviceID)
+		if err != nil {
+			return nil, err
+		}
+		e.saveLocalManifest(prof.Name, localChecksums)
+		e.maybePrune(ctx, prof.Name)
+		return res, nil
+	}
+
+	baseline := e.loadLocalManifest(prof.Name)
+	deltas := computeThreeWayDeltas(baseline, localChecksums, remoteManifest.FileChecksums)
+	if len(deltas) == 0 {
+		e.logger.Info("no changes detected")
+		e.saveLastSyncTime(prof.Name, time.Now().UTC())
+		e.maybePrune(ctx, prof.Name)
+		return result, nil
+	}
+
+	var conflicts []Delta
+	for _, d := range deltas {
+		if d.BothChanged {
+			conflicts = append(conflicts, d)
+		}
+	}
+
+	conflictChoice := ChoiceKeepLocal
+	if len(conflicts) > 0 {
+		if interactive {
+			choice, err := promptConflictResolution(conflicts)
+			if err != nil {
+				return nil, fmt.Errorf("conflict resolution: %w", err)
+			}
+			conflictChoice = choice
+		} else {
+			localLastSync, _ := GetLastSyncTime(prof.Name)
+			if remoteManifest.LastSyncTimestamp.After(localLastSync) {
+				conflictChoice = ChoiceKeepRemote
+			}
+			e.logger.Infof("background conflict resolution: keeping %s (last-writer-wins)",
+				map[ConflictChoice]string{ChoiceKeepLocal: "local", ChoiceKeepRemote: "remote"}[conflictChoice])
+		}
+	}
+
+	if running {
+		for _, d := range deltas {
+			if writesLocal(d, conflictChoice) {
+				return nil, fmt.Errorf("another device changed %s; close Helium and sync again to apply those changes", prof.Name)
+			}
+		}
+	}
+
+	// Objects referenced by the current manifest are already stored.
+	stored := make(map[string]bool, len(remoteManifest.FileChecksums))
+	for _, sum := range remoteManifest.FileChecksums {
+		stored[sum] = true
+	}
+
+	merged := make(map[string]string, len(localChecksums))
+	for k, v := range localChecksums {
+		merged[k] = v
+	}
+
+	upload := func(rel string) {
+		entry, ok := localFileMap[rel]
+		if !ok {
+			return
+		}
+		if !stored[entry.Checksum] {
+			e.logger.Debugf("uploading: %s", rel)
+			if err := e.remote.PutObject(ctx, prof.Name, entry.Checksum, entry.FullPath); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("upload %s: %v", rel, err))
+				return
+			}
+			stored[entry.Checksum] = true
+		}
+		result.Uploaded++
+		merged[rel] = entry.Checksum
+	}
+	download := func(rel string) {
+		sum := remoteManifest.FileChecksums[rel]
+		e.logger.Debugf("downloading: %s", rel)
+		if err := e.remote.FetchObject(ctx, prof.Name, sum, filepath.Join(prof.Path, rel)); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("download %s: %v", rel, err))
+			return
+		}
+		result.Downloaded++
+		merged[rel] = sum
+	}
+
+	e.startProgress("Syncing", len(deltas))
+	for _, d := range deltas {
+		switch {
+		case d.LocalOnly, d.LocalChanged:
+			upload(d.RelPath)
+		case d.RemoteOnly, d.RemoteChanged:
+			download(d.RelPath)
+		case d.BothChanged:
+			if conflictChoice == ChoiceKeepLocal {
+				if _, ok := localFileMap[d.RelPath]; ok {
+					upload(d.RelPath)
+				} else {
+					delete(merged, d.RelPath)
+					result.Deleted++
+				}
+			} else if _, ok := remoteManifest.FileChecksums[d.RelPath]; ok {
+				download(d.RelPath)
+			} else {
+				if err := os.Remove(filepath.Join(prof.Path, d.RelPath)); err != nil && !os.IsNotExist(err) {
+					result.Errors = append(result.Errors, fmt.Sprintf("local delete %s: %v", d.RelPath, err))
+				} else {
+					delete(merged, d.RelPath)
+					result.Deleted++
+				}
+			}
+		case d.LocalDeleted:
+			// Objects stay for older backups; prune removes them when unreferenced.
+			delete(merged, d.RelPath)
+			result.Deleted++
+		case d.RemoteDeleted:
+			if err := os.Remove(filepath.Join(prof.Path, d.RelPath)); err != nil && !os.IsNotExist(err) {
+				result.Errors = append(result.Errors, fmt.Sprintf("local delete %s: %v", d.RelPath, err))
+				continue
+			}
+			result.Deleted++
+			delete(merged, d.RelPath)
+		}
+		e.incrementProgress()
+	}
+	e.finishProgress()
+
+	// A manifest that misses a failed file would delete it on the next run.
+	if len(result.Errors) > 0 {
+		return result, fmt.Errorf("%d transfers failed for %s; nothing published, the next run retries", len(result.Errors), prof.Name)
+	}
+
+	now := time.Now().UTC()
+	if err := e.remote.Publish(ctx, prof.Name, &Manifest{
+		DeviceID:          deviceID,
+		LastSyncTimestamp: now,
+		FileChecksums:     merged,
+	}); err != nil {
+		return nil, fmt.Errorf("updating manifest: %w", err)
+	}
+
+	e.saveLastSyncTime(prof.Name, now)
+	e.saveLocalManifest(prof.Name, merged)
+	e.logger.Infof("sync complete for %s: uploaded=%d downloaded=%d deleted=%d errors=%d",
+		prof.Name, result.Uploaded, result.Downloaded, result.Deleted, len(result.Errors))
+
+	e.maybePrune(ctx, prof.Name)
+	return result, nil
+}
+
+// SyncAllProfiles syncs all discovered profiles, filtered by config if set.
+func (e *Engine) SyncAllProfiles(ctx context.Context, interactive bool) ([]*SyncResult, error) {
+	profiles, err := profile.Discover(e.cfg.HeliumDir)
+	if err != nil {
+		return nil, fmt.Errorf("discovering profiles: %w", err)
+	}
+	if len(profiles) == 0 {
+		return nil, fmt.Errorf("no profiles found in %s", e.cfg.HeliumDir)
+	}
+
+	if len(e.cfg.SyncProfiles) > 0 {
+		allowed := make(map[string]bool, len(e.cfg.SyncProfiles))
+		for _, name := range e.cfg.SyncProfiles {
+			allowed[name] = true
+		}
+		var filtered []profile.Profile
+		for _, prof := range profiles {
+			if allowed[prof.Name] {
+				filtered = append(filtered, prof)
+			} else {
+				e.logger.Debugf("skipping profile %s (not in sync_profiles)", prof.Name)
+			}
+		}
+		profiles = filtered
+		if len(profiles) == 0 {
+			return nil, fmt.Errorf("no matching profiles found for sync_profiles config")
+		}
+	}
+
+	var results []*SyncResult
+	for _, prof := range profiles {
+		result, err := e.SyncProfile(ctx, prof, interactive)
+		if err != nil {
+			e.logger.Error(fmt.Sprintf("sync failed for %s", prof.Name), err)
+			results = append(results, &SyncResult{ProfileName: prof.Name, Errors: []string{err.Error()}})
+			continue
+		}
+		results = append(results, result)
+	}
+	return results, nil
+}
+
+// initialUpload uploads all files for the first time.
+func (e *Engine) initialUpload(ctx context.Context, prof profile.Profile, files []profile.FileEntry, checksums map[string]string, deviceID string) (*SyncResult, error) {
+	result := &SyncResult{ProfileName: prof.Name}
+	uploaded := make(map[string]bool)
+	published := make(map[string]string, len(checksums))
+
+	e.startProgress("Uploading", len(files))
+	for _, f := range files {
+		if !uploaded[f.Checksum] {
+			e.logger.Debugf("uploading (initial): %s", f.RelPath)
+			if err := e.remote.PutObject(ctx, prof.Name, f.Checksum, f.FullPath); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("upload %s: %v", f.RelPath, err))
+				e.incrementProgress()
+				continue
+			}
+			uploaded[f.Checksum] = true
+		}
+		published[f.RelPath] = f.Checksum
+		result.Uploaded++
+		e.incrementProgress()
+	}
+	e.finishProgress()
+
+	if len(result.Errors) > 0 {
+		return nil, fmt.Errorf("%d uploads failed for %s: %s", len(result.Errors), prof.Name, result.Errors[0])
+	}
+
+	now := time.Now().UTC()
+	if err := e.remote.Publish(ctx, prof.Name, &Manifest{
+		DeviceID:          deviceID,
+		LastSyncTimestamp: now,
+		FileChecksums:     published,
+	}); err != nil {
+		return nil, fmt.Errorf("initial manifest upload: %w", err)
+	}
+	e.saveLastSyncTime(prof.Name, now)
+	return result, nil
 }
 
 // AcquireLock attempts to acquire a file lock for safe concurrent execution.
@@ -126,373 +442,6 @@ func ReleaseLock(f *os.File) {
 		f.Close()
 		os.Remove(config.LockFilePath())
 	}
-}
-
-// SyncProfile synchronizes a single profile using three-way merge.
-func (e *Engine) SyncProfile(ctx context.Context, prof profile.Profile, interactive bool) (*SyncResult, error) {
-	e.logger.Infof("starting sync for profile: %s", prof.Name)
-	result := &SyncResult{ProfileName: prof.Name}
-
-	// Debounce: skip if last sync was too recent
-	if lastSync, err := GetLastSyncTime(prof.Name); err == nil {
-		elapsed := time.Since(lastSync).Seconds()
-		if elapsed < debounceSeconds {
-			e.logger.Infof("debounce: last sync was %.0fs ago, skipping (threshold %ds)", elapsed, debounceSeconds)
-			return result, nil
-		}
-	}
-
-	// Check if Helium holds the profile lock
-	if profile.IsLocked(prof.Path) {
-		e.logger.Warn("profile is locked by Helium, skipping sync")
-		return nil, fmt.Errorf("profile %s is locked by Helium browser", prof.Name)
-	}
-
-	// Step 1-2: Scan local profile and build checksum map
-	e.logger.Debug("scanning local profile")
-	localFiles, err := profile.ScanProfile(prof.Path)
-	if err != nil {
-		return nil, fmt.Errorf("scanning profile %s: %w", prof.Name, err)
-	}
-
-	localChecksums := make(map[string]string)
-	localFileMap := make(map[string]profile.FileEntry)
-	for _, f := range localFiles {
-		localChecksums[f.RelPath] = f.Checksum
-		localFileMap[f.RelPath] = f
-	}
-
-	// Step 3: Download remote manifest
-	e.logger.Debug("downloading remote manifest")
-	deviceID, err := config.GetDeviceID()
-	if err != nil {
-		return nil, fmt.Errorf("getting device ID: %w", err)
-	}
-
-	remoteManifest, err := e.s3.GetManifest(ctx, prof.Name)
-	if err != nil {
-		return nil, fmt.Errorf("getting remote manifest: %w", err)
-	}
-
-	// No remote manifest — first upload
-	if remoteManifest == nil {
-		e.logger.Info("no remote manifest found, performing initial upload")
-		res, err := e.initialUpload(ctx, prof, localFiles, localChecksums, deviceID)
-		if err != nil {
-			return nil, err
-		}
-		e.saveLocalManifest(prof.Name, localChecksums)
-		return res, nil
-	}
-
-	// Load the baseline (local copy of manifest from last successful sync)
-	baseline := e.loadLocalManifest(prof.Name)
-
-	// Step 4: Compute three-way delta
-	e.logger.Debug("computing three-way delta")
-	deltas := computeThreeWayDeltas(baseline, localChecksums, remoteManifest.FileChecksums)
-
-	if len(deltas) == 0 {
-		e.logger.Info("no changes detected")
-		e.saveLastSyncTime(prof.Name, time.Now().UTC())
-		return result, nil
-	}
-
-	// Check for conflicts (BothChanged)
-	var conflicts []Delta
-	for _, d := range deltas {
-		if d.BothChanged {
-			conflicts = append(conflicts, d)
-		}
-	}
-
-	// Resolve conflicts
-	conflictChoice := ChoiceKeepLocal // default: last-writer-wins in background
-	if len(conflicts) > 0 {
-		if interactive {
-			choice, err := promptConflictResolution(conflicts)
-			if err != nil {
-				return nil, fmt.Errorf("conflict resolution: %w", err)
-			}
-			conflictChoice = choice
-		} else {
-			// Background: newer last_sync_timestamp wins (last-writer-wins)
-			localLastSync, _ := GetLastSyncTime(prof.Name)
-			if remoteManifest.LastSyncTimestamp.After(localLastSync) {
-				conflictChoice = ChoiceKeepRemote
-			} else {
-				conflictChoice = ChoiceKeepLocal
-			}
-			e.logger.Infof("background conflict resolution: keeping %s (last-writer-wins)",
-				map[ConflictChoice]string{ChoiceKeepLocal: "local", ChoiceKeepRemote: "remote"}[conflictChoice])
-		}
-	}
-
-	// Step 5: Apply deltas
-	// Build the merged checksum map for the new manifest
-	mergedChecksums := make(map[string]string)
-	// Start with everything that's unchanged
-	for k, v := range localChecksums {
-		mergedChecksums[k] = v
-	}
-
-	e.startProgress("Syncing", len(deltas))
-	for _, d := range deltas {
-		func() {
-			defer e.incrementProgress()
-			switch {
-			case d.LocalOnly:
-				// New local file — upload
-				entry, ok := localFileMap[d.RelPath]
-				if !ok {
-					return
-				}
-				e.logger.Debugf("uploading (new local): %s", d.RelPath)
-				if err := e.s3.UploadFile(ctx, prof.Name, d.RelPath, entry.FullPath); err != nil {
-					result.Errors = append(result.Errors, fmt.Sprintf("upload %s: %v", d.RelPath, err))
-					return
-				}
-				result.Uploaded++
-				mergedChecksums[d.RelPath] = localChecksums[d.RelPath]
-
-			case d.RemoteOnly:
-				// New remote file — download
-				localPath := filepath.Join(prof.Path, d.RelPath)
-				e.logger.Debugf("downloading (new remote): %s", d.RelPath)
-				if err := e.s3.DownloadFile(ctx, prof.Name, d.RelPath, localPath); err != nil {
-					result.Errors = append(result.Errors, fmt.Sprintf("download %s: %v", d.RelPath, err))
-					return
-				}
-				result.Downloaded++
-				mergedChecksums[d.RelPath] = remoteManifest.FileChecksums[d.RelPath]
-
-			case d.LocalChanged:
-				// Local changed, remote same as baseline — upload
-				entry, ok := localFileMap[d.RelPath]
-				if !ok {
-					return
-				}
-				e.logger.Debugf("uploading (local changed): %s", d.RelPath)
-				if err := e.s3.UploadFile(ctx, prof.Name, d.RelPath, entry.FullPath); err != nil {
-					result.Errors = append(result.Errors, fmt.Sprintf("upload %s: %v", d.RelPath, err))
-					return
-				}
-				result.Uploaded++
-				mergedChecksums[d.RelPath] = localChecksums[d.RelPath]
-
-			case d.RemoteChanged:
-				// Remote changed, local same as baseline — download
-				localPath := filepath.Join(prof.Path, d.RelPath)
-				e.logger.Debugf("downloading (remote changed): %s", d.RelPath)
-				if err := e.s3.DownloadFile(ctx, prof.Name, d.RelPath, localPath); err != nil {
-					result.Errors = append(result.Errors, fmt.Sprintf("download %s: %v", d.RelPath, err))
-					return
-				}
-				result.Downloaded++
-				mergedChecksums[d.RelPath] = remoteManifest.FileChecksums[d.RelPath]
-
-			case d.BothChanged:
-				// Conflict — use resolution choice
-				if conflictChoice == ChoiceKeepLocal {
-					entry, ok := localFileMap[d.RelPath]
-					if !ok {
-						return
-					}
-					e.logger.Debugf("uploading (conflict, keep local): %s", d.RelPath)
-					if err := e.s3.UploadFile(ctx, prof.Name, d.RelPath, entry.FullPath); err != nil {
-						result.Errors = append(result.Errors, fmt.Sprintf("upload %s: %v", d.RelPath, err))
-						return
-					}
-					result.Uploaded++
-					mergedChecksums[d.RelPath] = localChecksums[d.RelPath]
-				} else {
-					localPath := filepath.Join(prof.Path, d.RelPath)
-					e.logger.Debugf("downloading (conflict, keep remote): %s", d.RelPath)
-					if err := e.s3.DownloadFile(ctx, prof.Name, d.RelPath, localPath); err != nil {
-						result.Errors = append(result.Errors, fmt.Sprintf("download %s: %v", d.RelPath, err))
-						return
-					}
-					result.Downloaded++
-					mergedChecksums[d.RelPath] = remoteManifest.FileChecksums[d.RelPath]
-				}
-
-			case d.LocalDeleted:
-				// File deleted locally, still in remote — remove from remote
-				e.logger.Debugf("deleting from remote (deleted locally): %s", d.RelPath)
-				if err := e.s3.DeleteFile(ctx, prof.Name, d.RelPath); err != nil {
-					result.Errors = append(result.Errors, fmt.Sprintf("delete %s: %v", d.RelPath, err))
-					return
-				}
-				result.Deleted++
-				delete(mergedChecksums, d.RelPath)
-
-			case d.RemoteDeleted:
-				// File deleted remotely, still locally — remove local
-				localPath := filepath.Join(prof.Path, d.RelPath)
-				e.logger.Debugf("deleting local (deleted remotely): %s", d.RelPath)
-				if err := os.Remove(localPath); err != nil && !os.IsNotExist(err) {
-					result.Errors = append(result.Errors, fmt.Sprintf("local delete %s: %v", d.RelPath, err))
-					return
-				}
-				result.Deleted++
-				delete(mergedChecksums, d.RelPath)
-			}
-		}()
-	}
-	e.finishProgress()
-
-	// Step 6: Update remote manifest
-	now := time.Now().UTC()
-	newManifest := &s3client.Manifest{
-		DeviceID:         deviceID,
-		LastSyncTimestamp: now,
-		FileChecksums:    mergedChecksums,
-	}
-	if err := e.s3.PutManifest(ctx, prof.Name, newManifest); err != nil {
-		return nil, fmt.Errorf("updating manifest: %w", err)
-	}
-
-	// Step 7: Update local state
-	e.saveLastSyncTime(prof.Name, now)
-	e.saveLocalManifest(prof.Name, mergedChecksums)
-
-	e.logger.Infof("sync complete for %s: uploaded=%d downloaded=%d deleted=%d errors=%d",
-		prof.Name, result.Uploaded, result.Downloaded, result.Deleted, len(result.Errors))
-
-	return result, nil
-}
-
-// SyncAllProfiles syncs all discovered profiles, filtered by config if set.
-func (e *Engine) SyncAllProfiles(ctx context.Context, interactive bool) ([]*SyncResult, error) {
-	profiles, err := profile.Discover(e.cfg.HeliumDir)
-	if err != nil {
-		return nil, fmt.Errorf("discovering profiles: %w", err)
-	}
-
-	if len(profiles) == 0 {
-		return nil, fmt.Errorf("no profiles found in %s", e.cfg.HeliumDir)
-	}
-
-	// Filter to configured profiles if sync_profiles is set
-	if len(e.cfg.SyncProfiles) > 0 {
-		allowed := make(map[string]bool, len(e.cfg.SyncProfiles))
-		for _, name := range e.cfg.SyncProfiles {
-			allowed[name] = true
-		}
-		var filtered []profile.Profile
-		for _, prof := range profiles {
-			if allowed[prof.Name] {
-				filtered = append(filtered, prof)
-			} else {
-				e.logger.Debugf("skipping profile %s (not in sync_profiles)", prof.Name)
-			}
-		}
-		profiles = filtered
-		if len(profiles) == 0 {
-			return nil, fmt.Errorf("no matching profiles found for sync_profiles config")
-		}
-	}
-
-	var results []*SyncResult
-	for _, prof := range profiles {
-		result, err := e.SyncProfile(ctx, prof, interactive)
-		if err != nil {
-			e.logger.Error(fmt.Sprintf("sync failed for %s", prof.Name), err)
-			results = append(results, &SyncResult{
-				ProfileName: prof.Name,
-				Errors:      []string{err.Error()},
-			})
-			continue
-		}
-		results = append(results, result)
-	}
-	return results, nil
-}
-
-// RestoreProfile downloads all files for a profile from S3.
-func (e *Engine) RestoreProfile(ctx context.Context, prof profile.Profile) (*SyncResult, error) {
-	e.logger.Infof("restoring profile: %s", prof.Name)
-	result := &SyncResult{ProfileName: prof.Name}
-
-	manifest, err := e.s3.GetManifest(ctx, prof.Name)
-	if err != nil {
-		return nil, fmt.Errorf("getting manifest: %w", err)
-	}
-	if manifest == nil {
-		return nil, fmt.Errorf("no remote data found for profile %s", prof.Name)
-	}
-
-	e.startProgress("Restoring", len(manifest.FileChecksums))
-	for relPath := range manifest.FileChecksums {
-		if !profile.IsAllowed(relPath) {
-			result.Skipped++
-			e.incrementProgress()
-			continue
-		}
-		localPath := filepath.Join(prof.Path, relPath)
-		e.logger.Debugf("restoring: %s", relPath)
-		if err := e.s3.DownloadFile(ctx, prof.Name, relPath, localPath); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("restore %s: %v", relPath, err))
-			e.incrementProgress()
-			continue
-		}
-		result.Downloaded++
-		e.incrementProgress()
-	}
-	e.finishProgress()
-
-	deviceID, _ := config.GetDeviceID()
-	now := time.Now().UTC()
-	newManifest := &s3client.Manifest{
-		DeviceID:         deviceID,
-		LastSyncTimestamp: now,
-		FileChecksums:    manifest.FileChecksums,
-	}
-	if err := e.s3.PutManifest(ctx, prof.Name, newManifest); err != nil {
-		e.logger.Error("failed to update manifest after restore", err)
-	}
-	e.saveLastSyncTime(prof.Name, now)
-	e.saveLocalManifest(prof.Name, manifest.FileChecksums)
-
-	e.logger.Infof("restore complete for %s: downloaded=%d errors=%d",
-		prof.Name, result.Downloaded, len(result.Errors))
-	return result, nil
-}
-
-// GetRemoteProfiles returns a list of profiles in S3.
-func (e *Engine) GetRemoteProfiles(ctx context.Context) ([]string, error) {
-	return e.s3.ListRemoteProfiles(ctx)
-}
-
-// initialUpload uploads all allowed files for the first time.
-func (e *Engine) initialUpload(ctx context.Context, prof profile.Profile, files []profile.FileEntry, checksums map[string]string, deviceID string) (*SyncResult, error) {
-	result := &SyncResult{ProfileName: prof.Name}
-
-	e.startProgress("Uploading", len(files))
-	for _, f := range files {
-		e.logger.Debugf("uploading (initial): %s", f.RelPath)
-		if err := e.s3.UploadFile(ctx, prof.Name, f.RelPath, f.FullPath); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("upload %s: %v", f.RelPath, err))
-			e.incrementProgress()
-			continue
-		}
-		result.Uploaded++
-		e.incrementProgress()
-	}
-	e.finishProgress()
-
-	now := time.Now().UTC()
-	manifest := &s3client.Manifest{
-		DeviceID:         deviceID,
-		LastSyncTimestamp: now,
-		FileChecksums:    checksums,
-	}
-	if err := e.s3.PutManifest(ctx, prof.Name, manifest); err != nil {
-		return nil, fmt.Errorf("initial manifest upload: %w", err)
-	}
-
-	e.saveLastSyncTime(prof.Name, now)
-	return result, nil
 }
 
 // computeThreeWayDeltas computes deltas using baseline, local, and remote checksums.

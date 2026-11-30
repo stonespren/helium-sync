@@ -17,21 +17,27 @@ import (
 
 func newRestoreCmd() *cobra.Command {
 	var all bool
+	var at string
 
 	cmd := &cobra.Command{
 		Use:   "restore",
-		Short: "Restore profile data from S3",
-		Long:  "Download and restore Helium browser profile data from S3.",
+		Short: "Restore profile data from the remote",
+		Long: `Download and restore Helium browser profile data from the remote.
+
+Without --at the current remote state is restored. With --at, the backup whose
+timestamp starts with the given value is restored (see "helium-sync backups").
+Helium must be closed. Synced files that the backup does not contain are removed.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runRestore(all)
+			return runRestore(all, at)
 		},
 	}
 	cmd.Flags().BoolVar(&all, "all", false, "Restore all profiles")
+	cmd.Flags().StringVar(&at, "at", "", "Backup timestamp (prefix) to restore, e.g. 20261130T0915")
 
 	return cmd
 }
 
-func runRestore(all bool) error {
+func runRestore(all bool, at string) error {
 	if err := hsync.Init(false); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: failed to initialize logging: %v\n", err)
 	}
@@ -120,12 +126,12 @@ func runRestore(all bool) error {
 			Name: name,
 			Path: fmt.Sprintf("%s/%s", cfg.HeliumDir, name),
 		}
-		result, err := engine.RestoreProfile(ctx, prof)
+		result, err := engine.RestoreProfile(ctx, prof, at)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error restoring %s: %v\n", name, err)
 			continue
 		}
-		fmt.Printf("Restored %s: %d files downloaded", name, result.Downloaded)
+		fmt.Printf("Restored %s: %d files downloaded, %d removed", name, result.Downloaded, result.Deleted)
 		if len(result.Errors) > 0 {
 			fmt.Printf(", %d errors", len(result.Errors))
 		}

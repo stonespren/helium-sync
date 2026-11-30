@@ -12,25 +12,44 @@ import (
 )
 
 const (
-	DefaultHeliumDir   = ".config/net.imput.helium"
-	ConfigDirName      = "helium-sync"
-	StateDirName       = "helium-sync"
-	ConfigFileName     = "config.json"
-	DeviceIDFileName   = "device_id"
-	LockFileName       = "helium-sync.lock"
+	DefaultHeliumDir    = ".config/net.imput.helium"
+	ConfigDirName       = "helium-sync"
+	StateDirName        = "helium-sync"
+	ConfigFileName      = "config.json"
+	DeviceIDFileName    = "device_id"
+	LockFileName        = "helium-sync.lock"
 	DefaultSyncInterval = 15 // minutes
+	DefaultKeepLast     = 10
+	DefaultKeepDaily    = 14
 )
 
 // Config represents the application configuration.
 type Config struct {
 	HeliumDir    string   `json:"helium_dir"`
-	S3Bucket     string   `json:"s3_bucket"`
-	S3Region     string   `json:"s3_region"`
-	AWSProfile   string   `json:"aws_profile,omitempty"`
 	SyncInterval int      `json:"sync_interval_minutes"`
 	SyncProfiles []string `json:"sync_profiles,omitempty"`
 	LogLevel     string   `json:"log_level"`
-	SSE          bool     `json:"sse_s3"`
+
+	// Backend is "s3" (default) or "rclone".
+	Backend      string `json:"backend,omitempty"`
+	RcloneRemote string `json:"rclone_remote,omitempty"`
+
+	S3Bucket    string `json:"s3_bucket,omitempty"`
+	S3Region    string `json:"s3_region,omitempty"`
+	S3Endpoint  string `json:"s3_endpoint,omitempty"`
+	S3PathStyle bool   `json:"s3_path_style,omitempty"`
+	AWSProfile  string `json:"aws_profile,omitempty"`
+	SSE         bool   `json:"sse_s3"`
+
+	// Snapshot is "auto" (default), "zfs" or "none".
+	Snapshot string `json:"snapshot,omitempty"`
+
+	// IncludePaths and ExcludeNames replace the built-in lists when set.
+	IncludePaths []string `json:"include_paths,omitempty"`
+	ExcludeNames []string `json:"exclude_names,omitempty"`
+
+	KeepLast  int `json:"keep_last,omitempty"`
+	KeepDaily int `json:"keep_daily,omitempty"`
 }
 
 var (
@@ -99,6 +118,30 @@ func loadFromDisk() (*Config, error) {
 	}
 	if cfg.LogLevel == "" {
 		cfg.LogLevel = "info"
+	}
+	if cfg.Backend == "" {
+		cfg.Backend = "s3"
+	}
+	if cfg.Snapshot == "" {
+		cfg.Snapshot = "auto"
+	}
+	if cfg.KeepLast <= 0 {
+		cfg.KeepLast = DefaultKeepLast
+	}
+	if cfg.KeepDaily < 0 {
+		cfg.KeepDaily = 0
+	} else if cfg.KeepDaily == 0 {
+		cfg.KeepDaily = DefaultKeepDaily
+	}
+	switch cfg.Backend {
+	case "s3", "rclone":
+	default:
+		return nil, fmt.Errorf("invalid backend %q (want s3 or rclone)", cfg.Backend)
+	}
+	switch cfg.Snapshot {
+	case "auto", "zfs", "none":
+	default:
+		return nil, fmt.Errorf("invalid snapshot %q (want auto, zfs or none)", cfg.Snapshot)
 	}
 	return &cfg, nil
 }

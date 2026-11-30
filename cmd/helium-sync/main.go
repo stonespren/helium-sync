@@ -14,10 +14,10 @@ var version = "dev"
 func main() {
 	rootCmd := &cobra.Command{
 		Use:   "helium-sync",
-		Short: "Synchronize Helium browser profile data via S3",
-		Long: `helium-sync synchronizes selected Helium browser profile data
-across devices using Amazon S3. It supports automatic background sync
-via systemd timer and manual control via CLI.`,
+		Short: "Back up and synchronize Helium browser profile data",
+		Long: `helium-sync backs up and synchronizes selected Helium browser profile
+data to S3 or any rclone remote. It reads a running browser's profile from a
+ZFS snapshot, keeps restorable backups, and runs from a systemd timer.`,
 		Version: version,
 	}
 
@@ -42,6 +42,8 @@ via systemd timer and manual control via CLI.`,
 		newConfigCmd(),
 		newLogsCmd(),
 		newStatusCmd(),
+		newBackupsCmd(),
+		newPruneCmd(),
 		newSetupCmd(),
 	)
 
